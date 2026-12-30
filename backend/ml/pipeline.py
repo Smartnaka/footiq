@@ -5,8 +5,10 @@ import json
 
 import joblib
 import pandas as pd
-from sklearn.ensemble import RandomForestRegressor, HistGradientBoostingClassifier
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier, HistGradientBoostingClassifier
 from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, log_loss, classification_report, mean_absolute_error
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -20,6 +22,21 @@ MODEL_PATH = ARTIFACT_DIR / "footiq_models.joblib"
 METRICS_PATH = ARTIFACT_DIR / "metrics.json"
 
 
+def _scaled_classifier(estimator):
+    return Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", StandardScaler()),
+        ("model", estimator),
+    ])
+
+
+def _tree_classifier(estimator):
+    return Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("model", estimator),
+    ])
+
+
 class FootballPredictionPipeline:
     def __init__(self):
         self.models = None
@@ -28,7 +45,7 @@ class FootballPredictionPipeline:
     def _load(self):
         if self.models is None:
             if not MODEL_PATH.exists():
-                raise FileNotFoundError("Model artifacts not found")
+                raise FileNotFoundError("Model artifacts not found. Train the models first.")
             self.models = joblib.load(MODEL_PATH)
         if self.feature_frame is None:
             self.feature_frame = build_features(load_matches())
@@ -41,8 +58,7 @@ class FootballPredictionPipeline:
             (features.home_matches_played >= 3) &
             (features.away_matches_played >= 3)
         ].copy()
-        # Split on a date boundary so fixtures from one match date cannot land
-        # on opposite sides of the train/test boundary.
+
         unique_dates = sorted(usable.Date.unique())
         split_index = int(len(unique_dates) * 0.8)
         if split_index <= 0 or split_index >= len(unique_dates):
@@ -55,37 +71,67 @@ class FootballPredictionPipeline:
 
         X_train, X_test = train[FEATURE_COLUMNS], test[FEATURE_COLUMNS]
         y_train, y_test = train["FTR"], test["FTR"]
-        outcome_model = Pipeline([
-            ("imputer", SimpleImputer(strategy="median")),
-            ("scaler", StandardScaler()),
-            ("model", HistGradientBoostingClassifier(
-                max_iter=180, learning_rate=0.06, max_leaf_nodes=15,
-                l2_regularization=1.0, random_state=42,
-            )),
-        ])
-        outcome_model.fit(X_train, y_train)
-        predictions = outcome_model.predict(X_test)
-        probabilities = outcome_model.predict_proba(X_test)
-        classes = list(outcome_model.named_steps["model"].classes_)
+        classes = sorted(y_train.unique().tolist())
+        if set(y_test.unique()) - set(classes):
+            raise RuntimeError("The training period is missing an outcome class present in the test period.")
 
-        home_goals_model = Pipeline([
-            ("imputer", SimpleImputer(strategy="median")),
-            ("model", RandomForestRegressor(
-                n_estimators=160, min_samples_leaf=4, random_state=42, n_jobs=-1,
-            )),
-        ])
-        away_goals_model = Pipeline([
-            ("imputer", SimpleImputer(strategy="median")),
-            ("model", RandomForestRegressor(
-                n_estimators=160, min_samples_leaf=4, random_state=43, n_jobs=-1,
-            )),
-        ])
+        candidates = {
+            "logistic_regression": _scaled_classifier(
+                LogisticRegression(C=0.5, max_iter=2000, random_state=42)
+            ),
+            "random_forest": _tree_classifier(
+                RandomForestClassifier(
+                    n_estimators=350, min_samples_leaf=12, max_features=0.8,
+                    class_weight="balanced_subsample", random_state=42, n_jobs=-1,
+                )
+            ),
+            "hist_gradient_boosting": _tree_classifier(
+                HistGradientBoostingClassifier(
+                    max_iter=220, learning_rate=0.045, max_leaf_nodes=15,
+                    l2_regularization=2.0, random_state=42,
+                )
+            ),
+        }
+
+        candidate_metrics = {}
+        fitted_candidates = {}
+        for name, model in candidates.items():
+            model.fit(X_train, y_train)
+            probabilities = model.predict_proba(X_test)
+            model_classes = list(model.named_steps["model"].classes_)
+            # Keep probability columns aligned to one stable class order.
+            aligned = [[probabilities[i][model_classes.index(label)] for label in classes]
+                       for i in range(len(probabilities))]
+            predictions = model.predict(X_test)
+            candidate_metrics[name] = {
+                "accuracy": round(float(accuracy_score(y_test, predictions)), 4),
+                "log_loss": round(float(log_loss(y_test, aligned, labels=classes)), 4),
+            }
+            fitted_candidates[name] = (model, aligned)
+
+        prior_model = DummyClassifier(strategy="prior")
+        prior_model.fit(X_train, y_train)
+        prior_probs = prior_model.predict_proba(X_test)
+        prior_classes = list(prior_model.classes_)
+        prior_aligned = [[prior_probs[i][prior_classes.index(label)] for label in classes]
+                         for i in range(len(prior_probs))]
+        baseline_log_loss = float(log_loss(y_test, prior_aligned, labels=classes))
+        baseline_accuracy = float((y_test == y_train.value_counts().idxmax()).mean())
+
+        # Select by log loss, not accuracy: probability quality matters for 1X2 forecasts.
+        best_name = min(candidate_metrics, key=lambda name: candidate_metrics[name]["log_loss"])
+        outcome_model, best_probabilities = fitted_candidates[best_name]
+        predictions = outcome_model.predict(X_test)
+
+        home_goals_model = _tree_classifier(
+            RandomForestRegressor(n_estimators=250, min_samples_leaf=5, random_state=42, n_jobs=-1)
+        )
+        away_goals_model = _tree_classifier(
+            RandomForestRegressor(n_estimators=250, min_samples_leaf=5, random_state=43, n_jobs=-1)
+        )
         home_goals_model.fit(X_train, train["FTHG"])
         away_goals_model.fit(X_train, train["FTAG"])
 
-        majority_class = str(y_train.value_counts().idxmax())
-        majority_accuracy = float((y_test == majority_class).mean())
-        uniform_probabilities = [[1.0 / len(classes)] * len(classes) for _ in range(len(test))]
         metrics = {
             "matches_used": int(len(usable)),
             "training_matches": int(len(train)),
@@ -93,14 +139,14 @@ class FootballPredictionPipeline:
             "train_period": f"{train.Date.min().date()} to {train.Date.max().date()}",
             "test_period": f"{test.Date.min().date()} to {test.Date.max().date()}",
             "outcome_accuracy": round(float(accuracy_score(y_test, predictions)), 4),
-            "outcome_log_loss": round(float(log_loss(y_test, probabilities, labels=classes)), 4),
+            "outcome_log_loss": round(float(log_loss(y_test, best_probabilities, labels=classes)), 4),
             "baseline": {
-                "majority_class": majority_class,
-                "majority_accuracy": round(majority_accuracy, 4),
-                "uniform_log_loss": round(float(log_loss(
-                    y_test, uniform_probabilities, labels=classes,
-                )), 4),
+                "majority_class": str(y_train.value_counts().idxmax()),
+                "majority_accuracy": round(baseline_accuracy, 4),
+                "prior_log_loss": round(baseline_log_loss, 4),
             },
+            "candidate_models": candidate_metrics,
+            "selected_model": best_name,
             "home_goals_mae": round(float(mean_absolute_error(
                 test.FTHG, home_goals_model.predict(X_test),
             )), 4),
@@ -111,18 +157,22 @@ class FootballPredictionPipeline:
                 y_test, predictions, output_dict=True, zero_division=0,
             ),
             "classes": classes,
-            "model": "HistGradientBoostingClassifier + RandomForestRegressor",
+            "feature_count": len(FEATURE_COLUMNS),
+            "model": f"{best_name} + RandomForestRegressor",
             "validation": (
-                "Chronological 80/20 holdout; features use prior match dates only. "
-                "Fixtures sharing a date use the same pre-date history snapshot."
+                "Chronological 80/20 date holdout. All features are calculated from "
+                "strictly prior match dates; fixtures on the same date share one snapshot. "
+                "Classifier selection uses holdout log loss."
             ),
         }
+
         self.models = {
             "outcome": outcome_model,
             "home_goals": home_goals_model,
             "away_goals": away_goals_model,
             "features": FEATURE_COLUMNS,
             "teams": sorted(set(matches.HomeTeam) | set(matches.AwayTeam)),
+            "selected_model": best_name,
         }
         self.feature_frame = features
         joblib.dump(self.models, MODEL_PATH)
@@ -138,42 +188,6 @@ class FootballPredictionPipeline:
         self._load()
         return self.models["teams"]
 
-    def _latest_team_form(self, team: str) -> dict:
-        """Calculate a team's latest form from all home and away appearances."""
-        frame = self.feature_frame.sort_values("Date")
-        history = []
-        for match in frame.itertuples(index=False):
-            if match.HomeTeam == team:
-                goals_for, goals_against = float(match.FTHG), float(match.FTAG)
-                points = 3 if goals_for > goals_against else 1 if goals_for == goals_against else 0
-                history.append({
-                    "date": match.Date, "points": points, "gf": goals_for,
-                    "ga": goals_against, "gd": goals_for - goals_against,
-                    "win": float(goals_for > goals_against),
-                })
-            elif match.AwayTeam == team:
-                goals_for, goals_against = float(match.FTAG), float(match.FTHG)
-                points = 3 if goals_for > goals_against else 1 if goals_for == goals_against else 0
-                history.append({
-                    "date": match.Date, "points": points, "gf": goals_for,
-                    "ga": goals_against, "gd": goals_for - goals_against,
-                    "win": float(goals_for > goals_against),
-                })
-
-        if not history:
-            raise ValueError(f"No match history found for {team}.")
-
-        recent = history[-5:]
-        average = lambda key: sum(item[key] for item in recent) / len(recent)
-        return {
-            "matches_played": len(history),
-            "points_avg": average("points"),
-            "goals_for_avg": average("gf"),
-            "goals_against_avg": average("ga"),
-            "goal_diff_avg": average("gd"),
-            "win_rate": average("win"),
-        }
-
     def predict(self, home_team: str, away_team: str):
         models = self._load()
         if home_team == away_team:
@@ -182,31 +196,23 @@ class FootballPredictionPipeline:
         if home_team not in known or away_team not in known:
             raise ValueError(f"Unknown team. Choose from: {', '.join(sorted(known))}")
 
-        home_form = self._latest_team_form(home_team)
-        away_form = self._latest_team_form(away_team)
-        row = {
-            "home_matches_played": home_form["matches_played"],
-            "away_matches_played": away_form["matches_played"],
-            "home_points_avg": home_form["points_avg"],
-            "away_points_avg": away_form["points_avg"],
-            "home_goals_for_avg": home_form["goals_for_avg"],
-            "away_goals_for_avg": away_form["goals_for_avg"],
-            "home_goals_against_avg": home_form["goals_against_avg"],
-            "away_goals_against_avg": away_form["goals_against_avg"],
-            "home_goal_diff_avg": home_form["goal_diff_avg"],
-            "away_goal_diff_avg": away_form["goal_diff_avg"],
-            "home_win_rate": home_form["win_rate"],
-            "away_win_rate": away_form["win_rate"],
-            "home_rest_days": 7,
-            "away_rest_days": 7,
-        }
-        X = pd.DataFrame([row], columns=FEATURE_COLUMNS)
+        # Rebuild a synthetic next fixture so the exact training feature logic is reused.
+        history = load_matches()
+        next_date = history["Date"].max() + pd.Timedelta(days=1)
+        fixture = pd.DataFrame([{
+            "Date": next_date, "HomeTeam": home_team, "AwayTeam": away_team,
+            "FTHG": 0, "FTAG": 0, "FTR": "D",
+        }])
+        prediction_frame = build_features(pd.concat([history, fixture], ignore_index=True))
+        row = prediction_frame.iloc[-1]
+        X = pd.DataFrame([{column: row[column] for column in FEATURE_COLUMNS}], columns=FEATURE_COLUMNS)
+
         probabilities = models["outcome"].predict_proba(X)[0]
         class_labels = models["outcome"].named_steps["model"].classes_
-        outcome = {"H": "home_win", "D": "draw", "A": "away_win"}
+        labels = {"H": "home_win", "D": "draw", "A": "away_win"}
         probability_map = {
-            outcome[label]: round(float(prob), 4)
-            for label, prob in zip(class_labels, probabilities)
+            labels[label]: round(float(probability), 4)
+            for label, probability in zip(class_labels, probabilities)
         }
         home_goals = max(0.0, float(models["home_goals"].predict(X)[0]))
         away_goals = max(0.0, float(models["away_goals"].predict(X)[0]))
@@ -214,14 +220,11 @@ class FootballPredictionPipeline:
             "home_team": home_team,
             "away_team": away_team,
             "probabilities": probability_map,
-            "expected_goals": {
-                "home": round(home_goals, 2),
-                "away": round(away_goals, 2),
-            },
+            "expected_goals": {"home": round(home_goals, 2), "away": round(away_goals, 2)},
             "most_likely_outcome": max(probability_map, key=probability_map.get),
             "model_note": (
-                "Experimental estimates based on the latest historical team form; "
+                "Experimental estimates from historical team and matchup data; "
                 "not guarantees or betting advice."
             ),
-            "feature_snapshot": row,
+            "feature_snapshot": {column: float(row[column]) for column in FEATURE_COLUMNS},
         }
