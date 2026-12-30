@@ -16,10 +16,7 @@ def _avg(history: list[dict], key: str, window: int) -> float:
 def _team_features(history: list[dict], prefix: str) -> dict:
     result = {
         f"{prefix}_matches_played": len(history),
-        f"{prefix}_rest_days": 7,
     }
-    if history:
-        result[f"{prefix}_rest_days"] = min(max((history[-1]["date"] - history[-1]["date"]).days, 0), 30)
     for window in ROLLING_WINDOWS:
         suffix = f"last_{window}"
         for source, target in (
@@ -82,10 +79,10 @@ def build_features(matches: pd.DataFrame) -> pd.DataFrame:
                 "home_elo": home_elo,
                 "away_elo": away_elo,
                 "elo_difference": home_elo + HOME_ADVANTAGE_ELO - away_elo,
-                "home_table_points_per_game": table_points.get(home, 0) / max(table_played.get(home, 0), 1),
-                "away_table_points_per_game": table_points.get(away, 0) / max(table_played.get(away, 0), 1),
-                "home_table_goal_diff_per_game": table_gd.get(home, 0) / max(table_played.get(home, 0), 1),
-                "away_table_goal_diff_per_game": table_gd.get(away, 0) / max(table_played.get(away, 0), 1),
+                "home_historical_points_per_game": table_points.get(home, 0) / max(table_played.get(home, 0), 1),
+                "away_historical_points_per_game": table_points.get(away, 0) / max(table_played.get(away, 0), 1),
+                "home_historical_goal_diff_per_game": table_gd.get(home, 0) / max(table_played.get(home, 0), 1),
+                "away_historical_goal_diff_per_game": table_gd.get(away, 0) / max(table_played.get(away, 0), 1),
                 "h2h_matches": len(meetings),
                 "h2h_home_points_avg": _avg(meetings, "home_points", 5),
                 "h2h_goal_diff_avg": _avg(meetings, "goal_diff", 5),
@@ -143,7 +140,7 @@ FEATURE_COLUMNS = [
     "home_venue_points_avg", "home_venue_goals_for_avg", "home_venue_goals_against_avg",
     "away_venue_points_avg", "away_venue_goals_for_avg", "away_venue_goals_against_avg",
     "home_elo", "away_elo", "elo_difference",
-    "home_table_points_per_game", "away_table_points_per_game",
-    "home_table_goal_diff_per_game", "away_table_goal_diff_per_game",
+    "home_historical_points_per_game", "away_historical_points_per_game",
+    "home_historical_goal_diff_per_game", "away_historical_goal_diff_per_game",
     "h2h_matches", "h2h_home_points_avg", "h2h_goal_diff_avg",
 ]
