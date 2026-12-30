@@ -41,8 +41,15 @@ class FootballPredictionPipeline:
             (features.home_matches_played >= 3) &
             (features.away_matches_played >= 3)
         ].copy()
-        split = int(len(usable) * 0.8)
-        train, test = usable.iloc[:split], usable.iloc[split:]
+        # Split on a date boundary so fixtures from one match date cannot land
+        # on opposite sides of the train/test boundary.
+        unique_dates = sorted(usable.Date.unique())
+        split_index = int(len(unique_dates) * 0.8)
+        if split_index <= 0 or split_index >= len(unique_dates):
+            raise RuntimeError("Not enough distinct match dates for a chronological split.")
+        cutoff_date = unique_dates[split_index]
+        train = usable[usable.Date < cutoff_date].copy()
+        test = usable[usable.Date >= cutoff_date].copy()
         if len(train) < 100 or len(test) < 20:
             raise RuntimeError("Not enough historical matches to train and evaluate the model.")
 
