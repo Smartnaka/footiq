@@ -24,3 +24,16 @@ Open http://127.0.0.1:8000/docs and call `POST /api/v1/model/train` once. The tr
 
 ## Modelling notes
 Features for each historical fixture use only results completed before that fixture. Evaluation uses a chronological holdout rather than a random split. The current MVP estimates match outcomes and team goals; player-level analytics will be added only after integrating a reliable player dataset. Predictions are estimates, not guarantees.
+
+
+## Dataset collection and exploration
+
+From the `backend` directory, run:
+
+```bash
+python -m ml.explore_data
+```
+
+This downloads available EPL season CSV files from Football-Data.co.uk, stores the original season files in `backend/data/raw/`, and writes the combined dataset to `backend/data/epl_matches.csv`. Dataset files are intentionally excluded from Git because they can be regenerated.
+
+The script prints the dataset size, date range, teams, result distribution, sample rows and missing-value summary. Review this output before training.
