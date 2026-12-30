@@ -75,6 +75,22 @@ class FootballPredictionPipeline:
         if set(y_test.unique()) - set(classes):
             raise RuntimeError("The training period is missing an outcome class present in the test period.")
 
+        # Reserve the outer test period for one final, untouched evaluation.
+        inner_dates = sorted(train.Date.unique())
+        inner_cutoff = inner_dates[int(len(inner_dates) * 0.8)]
+        inner_train = train[train.Date < inner_cutoff]
+        inner_valid = train[train.Date >= inner_cutoff]
+        if len(inner_train) < 100 or len(inner_valid) < 20:
+            raise RuntimeError("Not enough data for chronological model-selection validation.")
+
+        X_inner_train = inner_train[FEATURE_COLUMNS]
+        y_inner_train = inner_train["FTR"]
+        X_inner_valid = inner_valid[FEATURE_COLUMNS]
+        y_inner_valid = inner_valid["FTR"]
+        selection_classes = sorted(y_inner_train.unique().tolist())
+        if set(y_inner_valid.unique()) - set(selection_classes):
+            raise RuntimeError("Inner validation contains an outcome class absent from its training period.")
+
         candidates = {
             "logistic_regression": _scaled_classifier(
                 LogisticRegression(C=0.5, max_iter=2000, random_state=42)
@@ -94,20 +110,30 @@ class FootballPredictionPipeline:
         }
 
         candidate_metrics = {}
-        fitted_candidates = {}
-        for name, model in candidates.items():
-            model.fit(X_train, y_train)
-            probabilities = model.predict_proba(X_test)
-            model_classes = list(model.named_steps["model"].classes_)
-            # Keep probability columns aligned to one stable class order.
-            aligned = [[probabilities[i][model_classes.index(label)] for label in classes]
+        for name, candidate in candidates.items():
+            candidate.fit(X_inner_train, y_inner_train)
+            probabilities = candidate.predict_proba(X_inner_valid)
+            model_classes = list(candidate.named_steps["model"].classes_)
+            aligned = [[probabilities[i][model_classes.index(label)] for label in selection_classes]
                        for i in range(len(probabilities))]
-            predictions = model.predict(X_test)
             candidate_metrics[name] = {
-                "accuracy": round(float(accuracy_score(y_test, predictions)), 4),
-                "log_loss": round(float(log_loss(y_test, aligned, labels=classes)), 4),
+                "validation_accuracy": round(float(accuracy_score(
+                    y_inner_valid, candidate.predict(X_inner_valid),
+                )), 4),
+                "validation_log_loss": round(float(log_loss(
+                    y_inner_valid, aligned, labels=selection_classes,
+                )), 4),
             }
-            fitted_candidates[name] = (model, aligned)
+
+        # Choose using inner validation only, then refit on all outer training data.
+        best_name = min(candidate_metrics, key=lambda name: candidate_metrics[name]["validation_log_loss"])
+        outcome_model = candidates[best_name]
+        outcome_model.fit(X_train, y_train)
+        probabilities = outcome_model.predict_proba(X_test)
+        model_classes = list(outcome_model.named_steps["model"].classes_)
+        aligned_probabilities = [[probabilities[i][model_classes.index(label)] for label in classes]
+                                 for i in range(len(probabilities))]
+        predictions = outcome_model.predict(X_test)
 
         prior_model = DummyClassifier(strategy="prior")
         prior_model.fit(X_train, y_train)
@@ -117,11 +143,6 @@ class FootballPredictionPipeline:
                          for i in range(len(prior_probs))]
         baseline_log_loss = float(log_loss(y_test, prior_aligned, labels=classes))
         baseline_accuracy = float((y_test == y_train.value_counts().idxmax()).mean())
-
-        # Select by log loss, not accuracy: probability quality matters for 1X2 forecasts.
-        best_name = min(candidate_metrics, key=lambda name: candidate_metrics[name]["log_loss"])
-        outcome_model, best_probabilities = fitted_candidates[best_name]
-        predictions = outcome_model.predict(X_test)
 
         home_goals_model = _tree_classifier(
             RandomForestRegressor(n_estimators=250, min_samples_leaf=5, random_state=42, n_jobs=-1)
@@ -139,7 +160,7 @@ class FootballPredictionPipeline:
             "train_period": f"{train.Date.min().date()} to {train.Date.max().date()}",
             "test_period": f"{test.Date.min().date()} to {test.Date.max().date()}",
             "outcome_accuracy": round(float(accuracy_score(y_test, predictions)), 4),
-            "outcome_log_loss": round(float(log_loss(y_test, best_probabilities, labels=classes)), 4),
+            "outcome_log_loss": round(float(log_loss(y_test, aligned_probabilities, labels=classes)), 4),
             "baseline": {
                 "majority_class": str(y_train.value_counts().idxmax()),
                 "majority_accuracy": round(baseline_accuracy, 4),
@@ -162,7 +183,7 @@ class FootballPredictionPipeline:
             "validation": (
                 "Chronological 80/20 date holdout. All features are calculated from "
                 "strictly prior match dates; fixtures on the same date share one snapshot. "
-                "Classifier selection uses holdout log loss."
+                "Classifier selection uses an inner chronological validation split; the outer test period remains untouched."
             ),
         }
 
