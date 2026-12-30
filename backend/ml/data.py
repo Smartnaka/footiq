@@ -23,7 +23,8 @@ def load_matches(force_download: bool = False) -> pd.DataFrame:
     combined_path = DATA_DIR / "epl_matches.csv"
     if combined_path.exists() and not force_download:
         cached = pd.read_csv(combined_path)
-        cached["Date"] = pd.to_datetime(cached["Date"], errors="coerce")
+        # Keep the original date strings intact. _clean() parses them with
+        # dayfirst=True to match Football-Data.co.uk date formatting.
         return _clean(cached)
 
     frames: list[pd.DataFrame] = []
