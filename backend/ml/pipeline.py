@@ -10,6 +10,15 @@ from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier, Hist
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, log_loss, classification_report, mean_absolute_error
+import numpy as np
+
+from ml.evaluation import (
+    align_probabilities,
+    multiclass_brier_score,
+    rolling_date_splits,
+    season_metrics,
+    top_label_calibration,
+)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -75,65 +84,91 @@ class FootballPredictionPipeline:
         if set(y_test.unique()) - set(classes):
             raise RuntimeError("The training period is missing an outcome class present in the test period.")
 
-        # Reserve the outer test period for one final, untouched evaluation.
-        inner_dates = sorted(train.Date.unique())
-        inner_cutoff = inner_dates[int(len(inner_dates) * 0.8)]
-        inner_train = train[train.Date < inner_cutoff]
-        inner_valid = train[train.Date >= inner_cutoff]
-        if len(inner_train) < 100 or len(inner_valid) < 20:
-            raise RuntimeError("Not enough data for chronological model-selection validation.")
+        # The outer test period remains untouched during all model selection.
+        def make_candidates():
+            return {
+                "logistic_regression": _scaled_classifier(
+                    LogisticRegression(C=0.5, max_iter=2000, random_state=42)
+                ),
+                "random_forest": _tree_classifier(
+                    RandomForestClassifier(
+                        n_estimators=350, min_samples_leaf=12, max_features=0.8,
+                        class_weight="balanced_subsample", random_state=42, n_jobs=-1,
+                    )
+                ),
+                "hist_gradient_boosting": _tree_classifier(
+                    HistGradientBoostingClassifier(
+                        max_iter=220, learning_rate=0.045, max_leaf_nodes=15,
+                        l2_regularization=2.0, random_state=42,
+                    )
+                ),
+            }
 
-        X_inner_train = inner_train[FEATURE_COLUMNS]
-        y_inner_train = inner_train["FTR"]
-        X_inner_valid = inner_valid[FEATURE_COLUMNS]
-        y_inner_valid = inner_valid["FTR"]
-        selection_classes = sorted(y_inner_train.unique().tolist())
-        if set(y_inner_valid.unique()) - set(selection_classes):
-            raise RuntimeError("Inner validation contains an outcome class absent from its training period.")
+        fold_results = {name: [] for name in make_candidates()}
+        validation_splits = rolling_date_splits(train, n_splits=3, initial_train_fraction=0.55)
+        for fold_index, (fold_train, fold_valid) in enumerate(validation_splits, start=1):
+            fold_classes = sorted(fold_train["FTR"].unique().tolist())
+            if set(fold_valid["FTR"].unique()) - set(fold_classes):
+                raise RuntimeError(
+                    f"Rolling validation fold {fold_index} contains an outcome class "
+                    "not present in its training period."
+                )
+            X_fold_train = fold_train[FEATURE_COLUMNS]
+            X_fold_valid = fold_valid[FEATURE_COLUMNS]
+            y_fold_train = fold_train["FTR"]
+            y_fold_valid = fold_valid["FTR"]
 
-        candidates = {
-            "logistic_regression": _scaled_classifier(
-                LogisticRegression(C=0.5, max_iter=2000, random_state=42)
-            ),
-            "random_forest": _tree_classifier(
-                RandomForestClassifier(
-                    n_estimators=350, min_samples_leaf=12, max_features=0.8,
-                    class_weight="balanced_subsample", random_state=42, n_jobs=-1,
-                )
-            ),
-            "hist_gradient_boosting": _tree_classifier(
-                HistGradientBoostingClassifier(
-                    max_iter=220, learning_rate=0.045, max_leaf_nodes=15,
-                    l2_regularization=2.0, random_state=42,
-                )
-            ),
-        }
+            for name, candidate in make_candidates().items():
+                candidate.fit(X_fold_train, y_fold_train)
+                raw_probs = candidate.predict_proba(X_fold_valid)
+                model_classes = candidate.named_steps["model"].classes_
+                aligned = align_probabilities(raw_probs, model_classes, fold_classes)
+                fold_results[name].append({
+                    "fold": fold_index,
+                    "training_matches": int(len(fold_train)),
+                    "validation_matches": int(len(fold_valid)),
+                    "validation_start": str(fold_valid.Date.min().date()),
+                    "validation_end": str(fold_valid.Date.max().date()),
+                    "accuracy": round(float(accuracy_score(
+                        y_fold_valid, candidate.predict(X_fold_valid),
+                    )), 4),
+                    "log_loss": round(float(log_loss(
+                        y_fold_valid, aligned, labels=fold_classes,
+                    )), 4),
+                    "brier_score": round(
+                        multiclass_brier_score(y_fold_valid, aligned, fold_classes), 4
+                    ),
+                })
 
         candidate_metrics = {}
-        for name, candidate in candidates.items():
-            candidate.fit(X_inner_train, y_inner_train)
-            probabilities = candidate.predict_proba(X_inner_valid)
-            model_classes = list(candidate.named_steps["model"].classes_)
-            aligned = [[probabilities[i][model_classes.index(label)] for label in selection_classes]
-                       for i in range(len(probabilities))]
+        for name, folds in fold_results.items():
             candidate_metrics[name] = {
-                "validation_accuracy": round(float(accuracy_score(
-                    y_inner_valid, candidate.predict(X_inner_valid),
-                )), 4),
-                "validation_log_loss": round(float(log_loss(
-                    y_inner_valid, aligned, labels=selection_classes,
-                )), 4),
+                "mean_validation_accuracy": round(
+                    float(np.mean([item["accuracy"] for item in folds])), 4
+                ),
+                "mean_validation_log_loss": round(
+                    float(np.mean([item["log_loss"] for item in folds])), 4
+                ),
+                "mean_validation_brier_score": round(
+                    float(np.mean([item["brier_score"] for item in folds])), 4
+                ),
+                "folds": folds,
             }
 
         # Choose using inner validation only, then refit on all outer training data.
-        best_name = min(candidate_metrics, key=lambda name: candidate_metrics[name]["validation_log_loss"])
-        outcome_model = candidates[best_name]
+        best_name = min(
+            candidate_metrics,
+            key=lambda name: candidate_metrics[name]["mean_validation_log_loss"],
+        )
+        outcome_model = make_candidates()[best_name]
         outcome_model.fit(X_train, y_train)
         probabilities = outcome_model.predict_proba(X_test)
         model_classes = list(outcome_model.named_steps["model"].classes_)
         aligned_probabilities = [[probabilities[i][model_classes.index(label)] for label in classes]
                                  for i in range(len(probabilities))]
         predictions = outcome_model.predict(X_test)
+        test_brier = multiclass_brier_score(y_test, aligned_probabilities, classes)
+        calibration = top_label_calibration(y_test, aligned_probabilities, classes)
 
         prior_model = DummyClassifier(strategy="prior")
         prior_model.fit(X_train, y_train)
@@ -152,6 +187,21 @@ class FootballPredictionPipeline:
         )
         home_goals_model.fit(X_train, train["FTHG"])
         away_goals_model.fit(X_train, train["FTAG"])
+        home_goal_predictions = home_goals_model.predict(X_test)
+        away_goal_predictions = away_goals_model.predict(X_test)
+        home_goal_baseline = float(train["FTHG"].mean())
+        away_goal_baseline = float(train["FTAG"].mean())
+        model_step = outcome_model.named_steps["model"]
+        feature_importance = []
+        if hasattr(model_step, "feature_importances_"):
+            feature_importance = [
+                {"feature": feature, "importance": round(float(value), 6)}
+                for feature, value in sorted(
+                    zip(FEATURE_COLUMNS, model_step.feature_importances_),
+                    key=lambda item: item[1],
+                    reverse=True,
+                )[:15]
+            ]
 
         metrics = {
             "matches_used": int(len(usable)),
@@ -161,6 +211,13 @@ class FootballPredictionPipeline:
             "test_period": f"{test.Date.min().date()} to {test.Date.max().date()}",
             "outcome_accuracy": round(float(accuracy_score(y_test, predictions)), 4),
             "outcome_log_loss": round(float(log_loss(y_test, aligned_probabilities, labels=classes)), 4),
+            "outcome_brier_score": round(test_brier, 4),
+            "probability_calibration": {
+                "method": "top-label confidence bins; descriptive diagnostic, not a calibration transform",
+                "bins": calibration,
+            },
+            "season_metrics": season_metrics(test, predictions, aligned_probabilities, classes),
+            "feature_importance": feature_importance,
             "baseline": {
                 "majority_class": str(y_train.value_counts().idxmax()),
                 "majority_accuracy": round(baseline_accuracy, 4),
@@ -168,12 +225,24 @@ class FootballPredictionPipeline:
             },
             "candidate_models": candidate_metrics,
             "selected_model": best_name,
-            "home_goals_mae": round(float(mean_absolute_error(
-                test.FTHG, home_goals_model.predict(X_test),
-            )), 4),
-            "away_goals_mae": round(float(mean_absolute_error(
-                test.FTAG, away_goals_model.predict(X_test),
-            )), 4),
+            "goal_prediction": {
+                "home": {
+                    "model_mae": round(float(mean_absolute_error(test.FTHG, home_goal_predictions)), 4),
+                    "training_mean_baseline_mae": round(float(mean_absolute_error(
+                        test.FTHG, np.full(len(test), home_goal_baseline),
+                    )), 4),
+                    "training_mean_prediction": round(home_goal_baseline, 4),
+                },
+                "away": {
+                    "model_mae": round(float(mean_absolute_error(test.FTAG, away_goal_predictions)), 4),
+                    "training_mean_baseline_mae": round(float(mean_absolute_error(
+                        test.FTAG, np.full(len(test), away_goal_baseline),
+                    )), 4),
+                    "training_mean_prediction": round(away_goal_baseline, 4),
+                },
+            },
+            "home_goals_mae": round(float(mean_absolute_error(test.FTHG, home_goal_predictions)), 4),
+            "away_goals_mae": round(float(mean_absolute_error(test.FTAG, away_goal_predictions)), 4),
             "outcome_report": classification_report(
                 y_test, predictions, output_dict=True, zero_division=0,
             ),
@@ -183,7 +252,9 @@ class FootballPredictionPipeline:
             "validation": (
                 "Chronological 80/20 date holdout. All features are calculated from "
                 "strictly prior match dates; fixtures on the same date share one snapshot. "
-                "Classifier selection uses an inner chronological validation split; the outer test period remains untouched."
+                "Classifier selection uses three expanding-window chronological validation folds; "
+                "the outer test period remains untouched. Multiclass Brier score is the mean "
+                "sum of squared class-probability errors per match."
             ),
         }
 
