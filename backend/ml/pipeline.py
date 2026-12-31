@@ -49,6 +49,49 @@ def _tree_classifier(estimator):
     ])
 
 
+def make_classifier_candidates():
+    return {
+        "logistic_regression": _scaled_classifier(
+            LogisticRegression(C=0.5, max_iter=2000, random_state=42)
+        ),
+        "random_forest": _tree_classifier(
+            RandomForestClassifier(
+                n_estimators=350, min_samples_leaf=12, max_features=0.8,
+                class_weight="balanced_subsample", random_state=42, n_jobs=-1,
+            )
+        ),
+        "hist_gradient_boosting": _tree_classifier(
+            HistGradientBoostingClassifier(
+                max_iter=220, learning_rate=0.045, max_leaf_nodes=15,
+                l2_regularization=2.0, random_state=42,
+            )
+        ),
+        "xgboost": _tree_classifier(
+            XGBClassifier(
+                objective="multi:softprob", eval_metric="mlogloss",
+                n_estimators=250, max_depth=3, learning_rate=0.03,
+                subsample=0.85, colsample_bytree=0.85,
+                min_child_weight=8, reg_lambda=5.0,
+                random_state=42, n_jobs=-1,
+            )
+        ),
+        "lightgbm": _tree_classifier(
+            LGBMClassifier(
+                objective="multiclass", n_estimators=250,
+                learning_rate=0.03, max_depth=3, num_leaves=7,
+                min_child_samples=30, reg_lambda=5.0,
+                random_state=42, n_jobs=-1, verbosity=-1,
+            )
+        ),
+        "catboost": _tree_classifier(
+            CatBoostClassifier(
+                loss_function="MultiClass", iterations=300, depth=4,
+                learning_rate=0.03, l2_leaf_reg=5.0,
+                random_seed=42, verbose=False, thread_count=-1,
+            )
+        ),
+    }
+
 class FootballPredictionPipeline:
     def __init__(self):
         self.models = None
@@ -90,50 +133,9 @@ class FootballPredictionPipeline:
         # Candidate models share identical chronological folds and pre-match features.
         # Model selection uses inner validation only; the outer test is a development
         # benchmark because it has been inspected in earlier project iterations.
-        def make_candidates():
-            return {
-                "logistic_regression": _scaled_classifier(
-                    LogisticRegression(C=0.5, max_iter=2000, random_state=42)
-                ),
-                "random_forest": _tree_classifier(
-                    RandomForestClassifier(
-                        n_estimators=350, min_samples_leaf=12, max_features=0.8,
-                        class_weight="balanced_subsample", random_state=42, n_jobs=-1,
-                    )
-                ),
-                "hist_gradient_boosting": _tree_classifier(
-                    HistGradientBoostingClassifier(
-                        max_iter=220, learning_rate=0.045, max_leaf_nodes=15,
-                        l2_regularization=2.0, random_state=42,
-                    )
-                ),
-                "xgboost": _tree_classifier(
-                    XGBClassifier(
-                        objective="multi:softprob", eval_metric="mlogloss",
-                        n_estimators=250, max_depth=3, learning_rate=0.03,
-                        subsample=0.85, colsample_bytree=0.85,
-                        min_child_weight=8, reg_lambda=5.0,
-                        random_state=42, n_jobs=-1,
-                    )
-                ),
-                "lightgbm": _tree_classifier(
-                    LGBMClassifier(
-                        objective="multiclass", n_estimators=250,
-                        learning_rate=0.03, max_depth=3, num_leaves=7,
-                        min_child_samples=30, reg_lambda=5.0,
-                        random_state=42, n_jobs=-1, verbosity=-1,
-                    )
-                ),
-                "catboost": _tree_classifier(
-                    CatBoostClassifier(
-                        loss_function="MultiClass", iterations=300, depth=4,
-                        learning_rate=0.03, l2_leaf_reg=5.0,
-                        random_seed=42, verbose=False, thread_count=-1,
-                    )
-                ),
-            }
 
-        fold_results = {name: [] for name in make_candidates()}
+
+        fold_results = {name: [] for name in make_classifier_candidates()}
         validation_splits = rolling_date_splits(train, n_splits=3, initial_train_fraction=0.55)
         for fold_index, (fold_train, fold_valid) in enumerate(validation_splits, start=1):
             fold_classes = sorted(fold_train["FTR"].unique().tolist())
