@@ -149,7 +149,7 @@ class FootballPredictionPipeline:
             y_fold_train = fold_train["FTR"]
             y_fold_valid = fold_valid["FTR"]
 
-            for name, candidate in make_candidates().items():
+            for name, candidate in make_classifier_candidates().items():
                 candidate.fit(X_fold_train, y_fold_train)
                 raw_probs = candidate.predict_proba(X_fold_valid)
                 model_classes = candidate.named_steps["model"].classes_
@@ -191,7 +191,7 @@ class FootballPredictionPipeline:
             candidate_metrics,
             key=lambda name: candidate_metrics[name]["mean_validation_log_loss"],
         )
-        outcome_model = make_candidates()[best_name]
+        outcome_model = make_classifier_candidates()[best_name]
         outcome_model.fit(X_train, y_train)
         probabilities = outcome_model.predict_proba(X_test)
         model_classes = list(outcome_model.named_steps["model"].classes_)
