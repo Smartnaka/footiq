@@ -222,6 +222,9 @@ class FootballPredictionPipeline:
                 "majority_class": str(y_train.value_counts().idxmax()),
                 "majority_accuracy": round(baseline_accuracy, 4),
                 "prior_log_loss": round(baseline_log_loss, 4),
+                "prior_brier_score": round(
+                    multiclass_brier_score(y_test, prior_aligned, classes), 4
+                ),
             },
             "candidate_models": candidate_metrics,
             "selected_model": best_name,
