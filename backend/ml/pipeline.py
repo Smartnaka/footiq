@@ -23,7 +23,8 @@ from ml.evaluation import (
     top_label_calibration,
 )
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.base import BaseEstimator, ClassifierMixin
 
 from ml.data import load_matches
 from ml.features import build_features, FEATURE_COLUMNS
@@ -66,15 +67,7 @@ def make_classifier_candidates():
                 l2_regularization=2.0, random_state=42,
             )
         ),
-        "xgboost": _tree_classifier(
-            XGBClassifier(
-                objective="multi:softprob", eval_metric="mlogloss",
-                n_estimators=250, max_depth=3, learning_rate=0.03,
-                subsample=0.85, colsample_bytree=0.85,
-                min_child_weight=8, reg_lambda=5.0,
-                random_state=42, n_jobs=-1,
-            )
-        ),
+        "xgboost": _tree_classifier(EncodedXGBClassifier()),
         "lightgbm": _tree_classifier(
             LGBMClassifier(
                 objective="multiclass", n_estimators=250,
@@ -91,6 +84,47 @@ def make_classifier_candidates():
             )
         ),
     }
+
+class EncodedXGBClassifier(BaseEstimator, ClassifierMixin):
+    """Preserve string outcome labels around XGBoost's numeric class requirement."""
+
+    def __init__(
+        self, n_estimators=250, max_depth=3, learning_rate=0.03,
+        subsample=0.85, colsample_bytree=0.85, min_child_weight=8,
+        reg_lambda=5.0, random_state=42, n_jobs=-1,
+    ):
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.learning_rate = learning_rate
+        self.subsample = subsample
+        self.colsample_bytree = colsample_bytree
+        self.min_child_weight = min_child_weight
+        self.reg_lambda = reg_lambda
+        self.random_state = random_state
+        self.n_jobs = n_jobs
+
+    def fit(self, X, y):
+        self.label_encoder_ = LabelEncoder()
+        encoded_y = self.label_encoder_.fit_transform(y)
+        self.model_ = XGBClassifier(
+            objective="multi:softprob", eval_metric="mlogloss",
+            n_estimators=self.n_estimators, max_depth=self.max_depth,
+            learning_rate=self.learning_rate, subsample=self.subsample,
+            colsample_bytree=self.colsample_bytree,
+            min_child_weight=self.min_child_weight, reg_lambda=self.reg_lambda,
+            random_state=self.random_state, n_jobs=self.n_jobs,
+        )
+        self.model_.fit(X, encoded_y)
+        self.classes_ = self.label_encoder_.classes_
+        return self
+
+    def predict_proba(self, X):
+        return self.model_.predict_proba(X)
+
+    def predict(self, X):
+        encoded_predictions = self.model_.predict(X).astype(int)
+        return self.label_encoder_.inverse_transform(encoded_predictions)
+
 
 class FootballPredictionPipeline:
     def __init__(self):
