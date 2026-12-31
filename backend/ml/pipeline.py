@@ -85,7 +85,7 @@ def make_classifier_candidates():
         ),
     }
 
-class EncodedXGBClassifier(BaseEstimator, ClassifierMixin):
+class EncodedXGBClassifier(ClassifierMixin, BaseEstimator):
     """Preserve string outcome labels around XGBoost's numeric class requirement."""
 
     def __init__(
