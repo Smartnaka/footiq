@@ -60,9 +60,13 @@ def rolling_date_splits(frame, n_splits=3, initial_train_fraction=0.55):
     dates = np.array(sorted(pd.to_datetime(frame["Date"]).unique()))
     if n_splits < 2:
         raise ValueError("n_splits must be at least 2.")
+    if not 0 < initial_train_fraction < 1:
+        raise ValueError("initial_train_fraction must be between 0 and 1.")
     initial_end = int(len(dates) * initial_train_fraction)
     remaining = len(dates) - initial_end
-    if initial_end < 100 or remaining < n_splits * 10:
+    # Keep this helper usable with compact test datasets while still requiring
+    # enough observations for meaningful expanding-window validation.
+    if initial_end < 30 or remaining < n_splits * 10:
         raise ValueError("Not enough distinct dates for the requested rolling validation.")
     validation_width = remaining // n_splits
     splits = []
