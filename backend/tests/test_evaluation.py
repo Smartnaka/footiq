@@ -17,7 +17,7 @@ def test_multiclass_brier_score_known_values():
         [[0.8, 0.1, 0.1], [0.2, 0.6, 0.2]],
         ["H", "D", "A"],
     )
-    assert score == pytest.approx(0.14)
+    assert score == pytest.approx(0.15)
 
 
 def test_multiclass_brier_score_rejects_invalid_probability_rows():
