@@ -9,6 +9,9 @@ from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier, HistGradientBoostingClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+from catboost import CatBoostClassifier
 from sklearn.metrics import accuracy_score, log_loss, classification_report, mean_absolute_error
 import numpy as np
 
@@ -84,7 +87,9 @@ class FootballPredictionPipeline:
         if set(y_test.unique()) - set(classes):
             raise RuntimeError("The training period is missing an outcome class present in the test period.")
 
-        # The outer test period remains untouched during all model selection.
+        # Candidate models share identical chronological folds and pre-match features.
+        # Model selection uses inner validation only; the outer test is a development
+        # benchmark because it has been inspected in earlier project iterations.
         def make_candidates():
             return {
                 "logistic_regression": _scaled_classifier(
@@ -100,6 +105,30 @@ class FootballPredictionPipeline:
                     HistGradientBoostingClassifier(
                         max_iter=220, learning_rate=0.045, max_leaf_nodes=15,
                         l2_regularization=2.0, random_state=42,
+                    )
+                ),
+                "xgboost": _tree_classifier(
+                    XGBClassifier(
+                        objective="multi:softprob", eval_metric="mlogloss",
+                        n_estimators=250, max_depth=3, learning_rate=0.03,
+                        subsample=0.85, colsample_bytree=0.85,
+                        min_child_weight=8, reg_lambda=5.0,
+                        random_state=42, n_jobs=-1,
+                    )
+                ),
+                "lightgbm": _tree_classifier(
+                    LGBMClassifier(
+                        objective="multiclass", n_estimators=250,
+                        learning_rate=0.03, max_depth=3, num_leaves=7,
+                        min_child_samples=30, reg_lambda=5.0,
+                        random_state=42, n_jobs=-1, verbosity=-1,
+                    )
+                ),
+                "catboost": _tree_classifier(
+                    CatBoostClassifier(
+                        loss_function="MultiClass", iterations=300, depth=4,
+                        learning_rate=0.03, l2_leaf_reg=5.0,
+                        random_seed=42, verbose=False, thread_count=-1,
                     )
                 ),
             }
@@ -256,7 +285,7 @@ class FootballPredictionPipeline:
                 "Chronological 80/20 date holdout. All features are calculated from "
                 "strictly prior match dates; fixtures on the same date share one snapshot. "
                 "Classifier selection uses three expanding-window chronological validation folds; "
-                "the outer test period remains untouched. Multiclass Brier score is the mean "
+                "the outer test period is reported as a development benchmark. Multiclass Brier score is the mean "
                 "sum of squared class-probability errors per match."
             ),
         }
